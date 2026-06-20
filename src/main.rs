@@ -25,10 +25,12 @@ use openpgp::types::{Curve, Features, HashAlgorithm, KeyFlags, SignatureType, Sy
 
 const DEFAULT_WINDOW_YEARS: u32 = 20;
 const SECONDS_PER_YEAR: u32 = 365 * 24 * 60 * 60;
-const CHUNK_SIZE: u32 = 1 << 28;
-const DEFAULT_WORK_GROUP_SIZE: usize = 256;
+const CHUNK_SIZE: u32 = u32::MAX;
+const DEFAULT_WORK_GROUP_SIZE: usize = 128;
 const KERNEL_SOURCE: &str = include_str!("search.cl");
-const KERNEL_NAME: &str = "search";
+const KERNEL_PREFIX: &str = "search_prefix";
+const KERNEL_SUFFIX_SHORT: &str = "search_suffix_short";
+const KERNEL_SUFFIX_LONG: &str = "search_suffix_long";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -40,7 +42,7 @@ struct Args {
     pattern: String,
 
     /// Match the start or end of the long key id.
-    #[arg(short, long, value_enum, default_value_t = Mode::Suffix)]
+    #[arg(short, long, value_enum, default_value_t = Mode::Prefix)]
     mode: Mode,
 
     /// User ID for the generated key, e.g. "Alice <alice@example.com>"
@@ -73,17 +75,20 @@ enum Mode {
 #[derive(Clone)]
 struct Pattern {
     text: String,
-    value: u64,
     len: usize,
     bits: u32,
-    mask: u64,
+    prefix_hi: u32,
+    prefix_lo: u32,
+    suffix_hi: u32,
+    suffix_lo: u32,
+    suffix_mask_hi: u32,
+    suffix_mask_lo: u32,
 }
 
 struct VanityKey {
     primary_key: Key4<SecretParts, PrimaryRole>,
     timestamp: u32,
-    words: [u32; 32],
-    block_count: u32,
+    words: [u32; 16],
 }
 
 struct ArmoredKey {
@@ -93,7 +98,9 @@ struct ArmoredKey {
 
 struct GpuSearch {
     queue: CommandQueue,
-    kernel: Kernel,
+    prefix_kernel: Kernel,
+    suffix_short_kernel: Kernel,
+    suffix_long_kernel: Kernel,
     words: Buffer<u32>,
     result: Buffer<u32>,
     work_group_size: usize,
@@ -141,7 +148,6 @@ fn main() -> Result<()> {
 
         let mut start_timestamp = key.timestamp;
         let mut remaining = u64::from(window_seconds.min(key.timestamp)) + 1;
-        let block_count = key.block_count;
 
         while remaining > 0 {
             let count = if remaining > u64::from(CHUNK_SIZE) {
@@ -150,9 +156,7 @@ fn main() -> Result<()> {
                 remaining as u32
             };
 
-            if let Some(hit) =
-                gpu.search(start_timestamp, count, block_count, args.mode, &pattern)?
-            {
+            if let Some(hit) = gpu.search(start_timestamp, count, args.mode, &pattern)? {
                 key.timestamp = hit.timestamp;
 
                 let logical_attempts = attempts + u64::from(start_timestamp - hit.timestamp) + 1;
@@ -209,12 +213,18 @@ impl GpuSearch {
         let context = Context::from_device(&device).context("failed to create OpenCL context")?;
         let queue = CommandQueue::create_default(&context, 0)
             .context("failed to create OpenCL command queue")?;
-        let program = Program::create_and_build_from_source(&context, KERNEL_SOURCE, "")
-            .map_err(|err| anyhow!("failed to build OpenCL kernel: {err}"))?;
-        let kernel = Kernel::create(&program, KERNEL_NAME).context("failed to create kernel")?;
+        let program =
+            Program::create_and_build_from_source(&context, KERNEL_SOURCE, "-cl-std=CL1.2")
+                .map_err(|err| anyhow!("failed to build OpenCL kernel: {err}"))?;
+        let prefix_kernel =
+            Kernel::create(&program, KERNEL_PREFIX).context("failed to create prefix kernel")?;
+        let suffix_short_kernel = Kernel::create(&program, KERNEL_SUFFIX_SHORT)
+            .context("failed to create short suffix kernel")?;
+        let suffix_long_kernel = Kernel::create(&program, KERNEL_SUFFIX_LONG)
+            .context("failed to create long suffix kernel")?;
 
         let words = unsafe {
-            Buffer::<u32>::create(&context, CL_MEM_READ_ONLY, 32, ptr::null_mut())
+            Buffer::<u32>::create(&context, CL_MEM_READ_ONLY, 16, ptr::null_mut())
                 .context("failed to create OpenCL words buffer")?
         };
         let result = unsafe {
@@ -224,7 +234,9 @@ impl GpuSearch {
 
         Ok(Self {
             queue,
-            kernel,
+            prefix_kernel,
+            suffix_short_kernel,
+            suffix_long_kernel,
             words,
             result,
             work_group_size,
@@ -232,7 +244,7 @@ impl GpuSearch {
         })
     }
 
-    fn set_words(&mut self, words: &[u32; 32]) -> Result<()> {
+    fn set_words(&mut self, words: &[u32; 16]) -> Result<()> {
         unsafe {
             self.queue
                 .enqueue_write_buffer(&mut self.words, CL_BLOCKING, 0, words, &[])
@@ -246,7 +258,6 @@ impl GpuSearch {
         &mut self,
         start_timestamp: u32,
         count: u32,
-        block_count: u32,
         mode: Mode,
         pattern: &Pattern,
     ) -> Result<Option<GpuHit>> {
@@ -257,27 +268,60 @@ impl GpuSearch {
                 .context("failed to clear OpenCL result buffer")?;
         }
 
-        let pattern_value = pattern.value;
         let bits = pattern.bits;
-        let mask = pattern.mask;
-        let prefix = u32::from(matches!(mode, Mode::Prefix));
         let global_work_size = round_up(count as usize, self.work_group_size);
 
         unsafe {
-            ExecuteKernel::new(&self.kernel)
-                .set_arg(&self.words)
-                .set_arg(&self.result)
-                .set_arg(&start_timestamp)
-                .set_arg(&count)
-                .set_arg(&block_count)
-                .set_arg(&pattern_value)
-                .set_arg(&bits)
-                .set_arg(&mask)
-                .set_arg(&prefix)
-                .set_global_work_size(global_work_size)
-                .set_local_work_size(self.work_group_size)
-                .enqueue_nd_range(&self.queue)
-                .context("failed to enqueue OpenCL search kernel")?;
+            match mode {
+                Mode::Prefix => {
+                    let prefix_hi = pattern.prefix_hi;
+                    let prefix_lo = pattern.prefix_lo;
+                    ExecuteKernel::new(&self.prefix_kernel)
+                        .set_arg(&self.words)
+                        .set_arg(&self.result)
+                        .set_arg(&start_timestamp)
+                        .set_arg(&count)
+                        .set_arg(&bits)
+                        .set_arg(&prefix_hi)
+                        .set_arg(&prefix_lo)
+                        .set_global_work_size(global_work_size)
+                        .set_local_work_size(self.work_group_size)
+                        .enqueue_nd_range(&self.queue)
+                        .context("failed to enqueue OpenCL prefix kernel")?;
+                }
+                Mode::Suffix if bits <= 32 => {
+                    let suffix_lo = pattern.suffix_lo;
+                    let suffix_mask_lo = pattern.suffix_mask_lo;
+                    ExecuteKernel::new(&self.suffix_short_kernel)
+                        .set_arg(&self.words)
+                        .set_arg(&self.result)
+                        .set_arg(&start_timestamp)
+                        .set_arg(&count)
+                        .set_arg(&suffix_lo)
+                        .set_arg(&suffix_mask_lo)
+                        .set_global_work_size(global_work_size)
+                        .set_local_work_size(self.work_group_size)
+                        .enqueue_nd_range(&self.queue)
+                        .context("failed to enqueue OpenCL short suffix kernel")?;
+                }
+                Mode::Suffix => {
+                    let suffix_hi = pattern.suffix_hi;
+                    let suffix_lo = pattern.suffix_lo;
+                    let suffix_mask_hi = pattern.suffix_mask_hi;
+                    ExecuteKernel::new(&self.suffix_long_kernel)
+                        .set_arg(&self.words)
+                        .set_arg(&self.result)
+                        .set_arg(&start_timestamp)
+                        .set_arg(&count)
+                        .set_arg(&suffix_hi)
+                        .set_arg(&suffix_lo)
+                        .set_arg(&suffix_mask_hi)
+                        .set_global_work_size(global_work_size)
+                        .set_local_work_size(self.work_group_size)
+                        .enqueue_nd_range(&self.queue)
+                        .context("failed to enqueue OpenCL long suffix kernel")?;
+                }
+            }
 
             self.queue
                 .enqueue_read_buffer(&self.result, CL_BLOCKING, 0, &mut empty, &[])
@@ -322,13 +366,12 @@ impl VanityKey {
         packet.push(primary_key.pk_algo().into());
         packet.extend(MarshalInto::to_vec(primary_key.mpis())?);
 
-        let (words, block_count) = sha1_words(&packet)?;
+        let words = sha1_words(&packet)?;
 
         Ok(Self {
             primary_key,
             timestamp,
             words,
-            block_count,
         })
     }
 
@@ -432,42 +475,70 @@ impl Pattern {
 
         let len = text.len();
         let bits = (len * 4) as u32;
-        let mask = if bits == 64 {
-            u64::MAX
+        let value_lo = value as u32;
+        let value_hi = (value >> 32) as u32;
+
+        let (prefix_hi, prefix_lo) = if bits <= 32 {
+            (0, value_lo)
         } else {
-            (1_u64 << bits) - 1
+            let low_bits = bits - 32;
+            let low_mask = if low_bits == 32 {
+                u64::MAX
+            } else {
+                (1_u64 << low_bits) - 1
+            };
+            ((value >> low_bits) as u32, (value & low_mask) as u32)
+        };
+
+        let (suffix_mask_hi, suffix_mask_lo) = if bits <= 32 {
+            let mask = if bits == 32 {
+                u32::MAX
+            } else {
+                ((1_u64 << bits) - 1) as u32
+            };
+            (0, mask)
+        } else {
+            let high_bits = bits - 32;
+            let mask = if high_bits == 32 {
+                u32::MAX
+            } else {
+                ((1_u64 << high_bits) - 1) as u32
+            };
+            (mask, u32::MAX)
         };
 
         Ok(Self {
             text,
-            value,
             len,
             bits,
-            mask,
+            prefix_hi,
+            prefix_lo,
+            suffix_hi: value_hi,
+            suffix_lo: value_lo,
+            suffix_mask_hi,
+            suffix_mask_lo,
         })
     }
 }
 
-fn sha1_words(input: &[u8]) -> Result<([u32; 32], u32)> {
-    if input.len() > 119 {
-        bail!("fingerprint packet is too large for the fast sha1 path");
+fn sha1_words(input: &[u8]) -> Result<[u32; 16]> {
+    if input.len() >= 56 {
+        bail!("fingerprint packet is too large for the gpu sha1 path");
     }
 
-    let mut blocks = [0_u8; 128];
+    let mut blocks = [0_u8; 64];
     blocks[..input.len()].copy_from_slice(input);
     blocks[input.len()] = 0x80;
 
     let bit_len = (input.len() as u64) * 8;
-    let block_count = if input.len() % 64 < 56 { 1 } else { 2 };
-    let length_offset = if block_count == 1 { 56 } else { 120 };
-    blocks[length_offset..length_offset + 8].copy_from_slice(&bit_len.to_be_bytes());
+    blocks[56..64].copy_from_slice(&bit_len.to_be_bytes());
 
-    let mut words = [0_u32; 32];
+    let mut words = [0_u32; 16];
     for (word, bytes) in words.iter_mut().zip(blocks.chunks_exact(4)) {
         *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     }
 
-    Ok((words, block_count))
+    Ok(words)
 }
 
 fn sha1_state_to_hex(state: [u32; 5]) -> String {

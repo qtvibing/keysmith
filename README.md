@@ -1,18 +1,14 @@
 # keysmith
 
-`keysmith` finds small vanity OpenPGP key ids on an OpenCL GPU.
+vanity openpgp key ids by the gpu
 
-It generates an Ed25519 primary key on the CPU, then walks the key creation timestamp on the GPU until the long key id matches your hex pattern. The long key id is the last 16 hex chars of an OpenPGP v4 fingerprint.
+keysmith generates an ed25519 openpgp primary key on the cpu, then has an opencl gpu walk the key creation timestamp backwards until the long key id matches a hex pattern
+
+on an amd 9070 xt / gfx1201, this currently does about 20 billion attempts/sec, so ~3s for 9 chars, ~30s for 10, and ~4h for 12
 
 ## install
 
-You need an OpenCL runtime for your GPU.
-
-```sh
-cargo install --path .
-```
-
-For a local build:
+install an opencl runtime for your gpu, then:
 
 ```sh
 cargo build --release
@@ -20,21 +16,31 @@ cargo build --release
 
 ## usage
 
-```sh
-keysmith C0FFEE --uid "Alice <alice@example.com>"
-```
-
-Useful options:
+prefix match, the default:
 
 ```sh
-keysmith 0xBEEF --uid "Alice <alice@example.com>" -o keys
-keysmith dead --mode prefix --uid "Alice <alice@example.com>" --dry-run
-keysmith cafe --mode suffix --uid "Alice <alice@example.com>" --dry-run
-keysmith 000000000 --uid "Alice <alice@example.com>" --window-years 56
-keysmith 000000000 --uid "Alice <alice@example.com>" --device 1
+./target/release/keysmith c0ffee --uid "alice <alice@example.com>"
 ```
 
-Output:
+suffix match:
+
+```sh
+./target/release/keysmith c0ffee --mode suffix --uid "alice <alice@example.com>"
+```
+
+write keys somewhere else:
+
+```sh
+./target/release/keysmith 000000000 --uid "alice <alice@example.com>" -o keys
+```
+
+pick a gpu:
+
+```sh
+./target/release/keysmith c0ffee --uid "alice <alice@example.com>" --device 1
+```
+
+## output
 
 ```text
 fingerprint: 0123456789ABCDEF0123456789ABCDEF00C0FFEE
@@ -43,7 +49,7 @@ public:      ./0123456789ABCDEF0123456789ABCDEF00C0FFEE.public.asc
 secret:      ./0123456789ABCDEF0123456789ABCDEF00C0FFEE.secret.asc
 ```
 
-Import the secret key with:
+import it with:
 
 ```sh
 gpg --import ./0123456789ABCDEF0123456789ABCDEF00C0FFEE.secret.asc
@@ -51,9 +57,7 @@ gpg --import ./0123456789ABCDEF0123456789ABCDEF00C0FFEE.secret.asc
 
 ## patterns
 
-Patterns are hex. Suffix mode is the default.
-
-These are equivalent:
+these are the same:
 
 ```text
 c0ffee
@@ -61,14 +65,9 @@ c0ffee
 C0:FF:EE
 ```
 
-Expected work is `16^n` attempts for `n` hex chars. Keep it short unless you like waiting.
+the expected work is `16^n` attempts for `n` hex chars
 
-Prefix mode gives ids like `0xC0FFEE..........`. Suffix mode gives ids like `0x..........C0FFEE`.
-
-## notes
-
-- search walks the key creation timestamp backward from now; `--window-years` controls how far before generating a fresh key
-- only the public fingerprint search runs on the GPU; key generation and export stay on the CPU
-- keys are Ed25519 with a Curve25519 encryption subkey
-- keys are not passphrase protected; add one after importing if you need it
-- this is for vanity ids, not stronger identity or security
+```text
+prefix: 0xC0FFEE..........
+suffix: 0x..........C0FFEE
+```
