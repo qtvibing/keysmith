@@ -1,0 +1,16 @@
+[package]
+name = "keysmith"
+version = "0.1.0"
+edition = "2024"
+description = "tiny vanity OpenPGP key id finder"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+opencl3 = "0.12.3"
+sequoia-openpgp = { version = "=1.16.0", default-features = false, features = ["crypto-rust", "allow-experimental-crypto", "allow-variable-time-crypto"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
